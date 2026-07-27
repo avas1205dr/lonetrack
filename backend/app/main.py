@@ -1,10 +1,12 @@
 import asyncio
+from starlette.middleware.sessions import SessionMiddleware
 from fastapi import FastAPI, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import router as auth_router
 from app.api.v1.users import router as users_router
+from app.core import config
 from app.db.session import get_db
 
 app = FastAPI()
@@ -12,6 +14,7 @@ app = FastAPI()
 app.include_router(auth_router)
 app.include_router(users_router)
 
+app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY)
 
 @app.get("/health")
 def health():
