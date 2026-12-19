@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { usePlayer } from './store/player'
 import { useSettings } from './store/settings'
 import { accentFrom } from './lib/palette'
@@ -11,6 +11,7 @@ import Nav from './components/Nav'
 import TrackCard from './components/TrackCard'
 import SoundPanel from './components/SoundPanel'
 import Search from './pages/Search'
+import Home from './pages/Home'
 import Library from './pages/Library'
 import Profile from './pages/Profile'
 import Settings from './pages/Settings'
@@ -55,6 +56,12 @@ function useGlobalEffects() {
   }, [])
 }
 
+function RootPage() {
+  const { search, state } = useLocation()
+  const params = new URLSearchParams(search)
+  return params.has('q') || params.has('source') ? <Navigate to={`/search${search}`} state={state} replace /> : <Home />
+}
+
 export default function App() {
   useGlobalEffects()
 
@@ -64,10 +71,12 @@ export default function App() {
       <Nav />
       <main className="app">
         <Routes>
-          <Route path="/" element={<Search />} />
+          <Route path="/" element={<RootPage />} />
+          <Route path="/search" element={<Search />} />
           <Route path="/library" element={<Library />} />
           <Route path="/profile" element={<Profile />} />
           <Route path="/settings" element={<Settings />} />
+          <Route path="/artist/lookup" element={<Artist />} />
           <Route path="/artist/:source/:id" element={<Artist />} />
           <Route path="/album/:source/:id" element={<Album />} />
           <Route path="*" element={<Navigate to="/" replace />} />

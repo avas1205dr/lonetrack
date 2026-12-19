@@ -16,3 +16,5 @@ class TrackRead(BaseModel):
     created_at: datetime
     duration: timedelta
     error: Optional[str] = None  # причина, если status = failed
+    preparation: Optional[str] = None
+    retryable: bool = True

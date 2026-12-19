@@ -21,10 +21,11 @@ export default function Settings() {
   return (
     <>
       <h1 className="title">Настройки</h1>
+      <p className="note">Настройте внешний вид и управление плеером.</p>
+      <h2 className="sub">Оформление</h2>
       <div className="panel glass settings">
         <Switch on={s.motion} onChange={(motion) => s.set({ motion })} label="Анимация фона" hint="Дымные шары. Отключите, если тормозит." />
         <Switch on={s.glow} onChange={(glow) => s.set({ glow })} label="Свечение обложки" hint="Яркий ореол вокруг обложки." />
-        <Switch on={s.wave} onChange={(wave) => s.set({ wave })} label="Волна по треку" hint="Полоса перемотки в виде волны." />
         <Switch on={s.dynamic} onChange={(dynamic) => s.set({ dynamic })} label="Цвета по обложке" hint="Интерфейс подстраивается под играющий трек." />
         {!s.dynamic && (
           <div className="setting">
@@ -34,13 +35,21 @@ export default function Settings() {
             </div>
           </div>
         )}
+      </div>
+      <h2 className="sub">Плеер</h2>
+      <div className="panel glass settings">
+        <Switch on={s.wave} onChange={(wave) => s.set({ wave })} label="График на полосе перемотки" hint="Когда выключен, вместо графика отображается обычная полоса." />
+        <div className="setting"><span><b>Где найти «Волну»</b><small>В меню трека «⋯» выберите «Волна по треку». Когда очередь закончится, плеер подберёт продолжение сам.</small></span></div>
+      </div>
+      <h2 className="sub">Данные на устройстве</h2>
+      <div className="panel glass settings">
         <div className="setting">
           <span><b>История поиска</b><small>Недавние запросы на странице поиска.</small></span>
           <button className="pill glass" disabled={!recentCount} onClick={clearRecent}>Очистить</button>
         </div>
         <div className="setting">
-          <span><b>Сбросить всё</b><small>Любимые, плейлисты и настройки на этом устройстве.</small></span>
-          <button className="pill ghost" onClick={() => { if (sure) { for (const key of ['lonetrack-library', 'lonetrack-settings', 'lonetrack-sound']) localStorage.removeItem(key); location.reload() } else setSure(true) }}>
+          <span><b>Сбросить всё</b><small>Любимые, плейлисты, оценки текстов и настройки на этом устройстве.</small></span>
+          <button className="pill ghost" onClick={() => { if (sure) { for (const key of ['lonetrack-library', 'lonetrack-settings', 'lonetrack-sound', 'lonetrack-lyrics-feedback', 'lonetrack-disliked']) localStorage.removeItem(key); location.reload() } else setSure(true) }}>
             {sure ? 'Точно сбросить?' : 'Сбросить'}
           </button>
         </div>

@@ -2,12 +2,15 @@
 
 import asyncio
 import logging
+from collections import OrderedDict
+from itertools import zip_longest
+from time import monotonic
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, text
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +22,9 @@ from app.db.session import get_db
 from app.models.library import Album, Artist, Track, SourceType, TrackStatus
 from app.schemas.track_metadata import TrackMetadata
 from app.schemas.tracks import TrackRead
-from app.tasks.track_import import fetch_and_store_track, enqueue_fetch
+from app.tasks.track_import import enqueue_attempt, enqueue_fetch
+from app.core.import_jobs import MESSAGES, PERMANENT, classify_error, fail_job, jobs_available, locked_track, may_schedule, new_job, now_utc
+from app.models.track_import_job import TrackImportJob
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/tracks", tags=["tracks"])
@@ -50,24 +55,65 @@ def _dedup(items: list[TrackMetadata]) -> list[TrackMetadata]:
     return out
 
 
+@router.get("/sources", response_model=list[str])
+async def search_sources() -> list[str]:
+    return list(SOURCES)
+
+
 @router.get("/search", response_model=SearchResponse)
 async def search(
     query: str,
     sources: list[str] | None = Query(None),
-    limit: int = Query(10, ge=1, le=50),
+    limit: int = Query(40, ge=1, le=50),
 ) -> SearchResponse:
-    names = sources or list(SOURCES)
+    names = tuple(sorted(set(sources or SOURCES)))
+    try:
+        for name in names:
+            get_source(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    key = (query.strip(), names, limit)
+    cached = _search_cache.get(key)
+    if cached and monotonic() - cached[0] < 60:
+        _search_cache.move_to_end(key)
+        return cached[1]
+    pending = _search_pending.get(key)
+    if pending is None:
+        pending = asyncio.create_task(_run_search(key))
+        _search_pending[key] = pending
+        pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    return await asyncio.shield(pending)
+
+
+_search_cache: OrderedDict[tuple, tuple[float, SearchResponse]] = OrderedDict()
+_search_pending: dict[tuple, asyncio.Task] = {}
+
+
+async def _run_search(key: tuple) -> SearchResponse:
+    try:
+        result = await _search_sources(*key)
+        if not result.errors:
+            _search_cache[key] = (monotonic(), result)
+            _search_cache.move_to_end(key)
+            if len(_search_cache) > 128:
+                _search_cache.popitem(last=False)
+        return result
+    finally:
+        _search_pending.pop(key, None)
+
+
+async def _search_sources(query: str, names: tuple[str, ...], limit: int) -> SearchResponse:
     try:
         getters = [get_source(n) for n in names]
     except ValueError as e:
         raise HTTPException(400, str(e))
 
     results = await asyncio.gather(
-        *(asyncio.wait_for(s.search(query, limit), timeout=SEARCH_TIMEOUT) for s in getters),
+        *(asyncio.wait_for(s.search(query, min(limit, max(10, (limit * 2 + len(getters) - 1) // len(getters)))), timeout=SEARCH_TIMEOUT) for s in getters),
         return_exceptions=True,
     )
 
-    out: list[TrackMetadata] = []
+    successful: list[list[TrackMetadata]] = []
     errors: dict[str, str] = {}
     for src, res in zip(getters, results):
         if isinstance(res, BaseException):
@@ -81,8 +127,9 @@ async def search(
                     exc_info=(type(res), res, res.__traceback__),
                 )
             continue
-        out.extend(res)
-    return SearchResponse(results=_dedup(out), errors=errors)
+        successful.append(res)
+    interleaved = [track for batch in zip_longest(*successful) for track in batch if track is not None]
+    return SearchResponse(results=_dedup(interleaved)[:limit], errors=errors)
 
 
 @router.get("/artist/{source}/{external_id}", response_model=ArtistPage)
@@ -136,6 +183,7 @@ async def sources_health() -> dict:
 
 async def _get_or_create_artist(db: AsyncSession, md: TrackMetadata, source: SourceType) -> Artist:
     if md.artist_external_id:
+        await db.execute(text("select pg_advisory_xact_lock(9241, hashtext(:key))"), {"key": f"{source.value}:{md.artist_external_id}"})
         artist = await db.scalar(
             select(Artist).where(
                 and_(Artist.external_id == md.artist_external_id, Artist.source == source)
@@ -173,52 +221,114 @@ async def _get_or_create_album(db: AsyncSession, md: TrackMetadata, artist: Arti
     return album
 
 
-@router.post("/import", response_model=TrackRead)
-async def import_track(track_metadata: TrackMetadata, db: AsyncSession = Depends(get_db)):
-    source = SourceType(track_metadata.source.value)
+async def _public_track(db, track, known_enabled=None):
+    if track.status == TrackStatus.READY:
+        return TrackRead.model_validate(track)
+    enabled = known_enabled if known_enabled is not None else await jobs_available(db)
+    job = await db.get(TrackImportJob, track.id) if enabled else None
+    clock = now_utc()
+    if track.status == TrackStatus.PENDING:
+        stale = job.lease_until <= clock if job else may_schedule(track, None, clock)
+        return TrackRead.model_validate(track).model_copy(update={
+            "preparation": "stale" if stale else job.phase if job else "queued",
+        })
+    code = job.failure_code if job else classify_error(track.error)
+    return TrackRead.model_validate(track).model_copy(update={
+        "preparation": code, "retryable": code not in PERMANENT, "error": MESSAGES.get(code, MESSAGES["temporary"]),
+    })
 
-    existing = await db.scalar(
-        select(Track).where(
-            and_(Track.external_id == track_metadata.external_id, Track.source == source)
-        )
-    )
-    if existing is not None:
-        if existing.status == TrackStatus.FAILED:
-            existing.status = TrackStatus.PENDING
-            existing.error = None
-            await db.commit()
-            enqueue_fetch(source.value, existing.external_id)
-        return existing
 
-    artist = await _get_or_create_artist(db, track_metadata, source)
-    album = await _get_or_create_album(db, track_metadata, artist)
-
-    track = Track(
-        external_id=track_metadata.external_id,
-        name=track_metadata.name,
-        duration=timedelta(seconds=track_metadata.duration_seconds),
-        source=source,
-        artists=[artist],
-        album=album,
-        license_url=track_metadata.license_url,
-        status=TrackStatus.PENDING,
-    )
-    db.add(track)
+async def _dispatch(db, track, job):
+    generation, track_id = job.generation, track.id
     await db.commit()
-    await db.refresh(track)
+    try:
+        await asyncio.wait_for(asyncio.to_thread(enqueue_attempt, track_id, generation), timeout=5)
+    except Exception:
+        # A late publish is harmless: the consumer will refuse a terminal or superseded generation.
+        current = await locked_track(db, track_id)
+        owned = await db.get(TrackImportJob, track_id, populate_existing=True)
+        if current is not None and owned is not None and owned.generation == generation and owned.phase == "queued":
+            fail_job(current, owned, "worker_unavailable", now_utc())
+            await db.commit()
+        log.warning("audio preparation dispatch failed for track id=%s", track_id)
 
-    enqueue_fetch(source.value, track.external_id)
-    return track
+
+@router.post("/import", response_model=TrackRead)
+async def import_track(track_metadata: TrackMetadata, retry: bool = False, db: AsyncSession = Depends(get_db)):
+    source = SourceType(track_metadata.source.value)
+    # Serialize the creation path, including the case where the track row does not exist yet.
+    await db.execute(text("select pg_advisory_xact_lock(9240, hashtext(:key))"), {"key": f"{source.value}:{track_metadata.external_id}"})
+    track = await db.scalar(select(Track).where(
+        Track.external_id == track_metadata.external_id, Track.source == source,
+    ).with_for_update())
+    fresh = track is None
+
+    if fresh:
+        artist = await _get_or_create_artist(db, track_metadata, source)
+        album = await _get_or_create_album(db, track_metadata, artist)
+        track = Track(
+            external_id=track_metadata.external_id, name=track_metadata.name,
+            duration=timedelta(seconds=track_metadata.duration_seconds), source=source,
+            artists=[artist], album=album, license_url=track_metadata.license_url, status=TrackStatus.PENDING,
+        )
+        db.add(track)
+        await db.flush()
+        await db.refresh(track)
+
+    enabled = await jobs_available(db)
+    if not enabled:
+        # Rolling-deployment compatibility until the separate lease table has been migrated.
+        if fresh or (retry and track.status == TrackStatus.FAILED and classify_error(track.error) not in (PERMANENT | {'rate_limited'})):
+            track.status, track.error = TrackStatus.PENDING, None
+            await db.commit()
+            try:
+                await asyncio.wait_for(asyncio.to_thread(enqueue_fetch, source.value, track.external_id), timeout=5)
+            except Exception:
+                raise HTTPException(503, "Сервис подготовки треков сейчас недоступен.") from None
+        return await _public_track(db, track, False)
+
+    job = await db.get(TrackImportJob, track.id)
+    clock = now_utc()
+    if retry and job is None and track.status == TrackStatus.FAILED and classify_error(track.error) == 'rate_limited':
+        job = new_job(db, track, None, clock)
+        fail_job(track, job, 'rate_limited', clock)
+        await db.commit()
+    elif fresh or may_schedule(track, job, clock, explicit=retry):
+        await _dispatch(db, track, new_job(db, track, job, clock))
+    return await _public_track(db, track, True)
 
 
 @router.get("/{track_id}", response_model=TrackRead)
 async def get_track_by_id(track_id: int, db: AsyncSession = Depends(get_db)):
-    track = await db.scalar(
-        select(Track).where(Track.id == track_id).options(selectinload(Track.artists))
-    )
+    track = await db.get(Track, track_id)
     if track is None:
         raise HTTPException(404, "Track not found")
-    return track
+    return await _public_track(db, track)
+
+
+@router.post("/{track_id}/repair", response_model=TrackRead)
+async def repair_track(track_id: int, db: AsyncSession = Depends(get_db)):
+    track = await locked_track(db, track_id)
+    if track is None:
+        raise HTTPException(404, "Track not found")
+    if track.status != TrackStatus.READY:
+        return await _public_track(db, track)
+
+    if track.file_url:
+        try:
+            exists = await asyncio.wait_for(storage.object_exists("music-tracks", track.file_url), timeout=4)
+        except Exception:
+            raise HTTPException(503, "Хранилище аудио сейчас недоступно.") from None
+        if exists:
+            # Fresh stream redirect on the next playback attempt; do not download again.
+            return await _public_track(db, track)
+    if not track.external_id or track.source == SourceType.USER_UPLOAD:
+        raise HTTPException(409, "Файл этой записи отсутствует; исходный файл нужен заново.")
+    if not await jobs_available(db):
+        raise HTTPException(503, "Восстановление файлов пока недоступно.")
+    job = await db.get(TrackImportJob, track.id)
+    await _dispatch(db, track, new_job(db, track, job, now_utc()))
+    return await _public_track(db, track, True)
 
 
 @router.get("/{track_id}/stream")
@@ -227,8 +337,11 @@ async def stream_track(track_id: int, db: AsyncSession = Depends(get_db)):
     if track is None or track.status != TrackStatus.READY or not track.file_url:
         raise HTTPException(404, "Track not ready")
 
-    url = await storage.get_presigned_url(
-        bucket="music-tracks", key=track.file_url, content_type=track.mime_type
-    )
+    try:
+        url = await asyncio.wait_for(storage.get_presigned_url(
+            bucket="music-tracks", key=track.file_url, content_type=track.mime_type
+        ), timeout=4)
+    except Exception:
+        raise HTTPException(503, "Хранилище аудио сейчас недоступно.") from None
     url = url.replace(config.MINIO_ENDPOINT_URL, config.MINIO_PUBLIC_URL, 1)
-    return RedirectResponse(url)
+    return RedirectResponse(url, headers={"Cache-Control": "private, no-store"})

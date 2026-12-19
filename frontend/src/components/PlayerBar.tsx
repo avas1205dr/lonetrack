@@ -1,7 +1,7 @@
-import { memo, useRef, useState, type CSSProperties } from 'react'
+import { Component, memo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { useNavigate } from 'react-router-dom'
-import { artistPath } from '../lib/artist'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { artistRoute } from '../lib/artist'
 import { usePlayer } from '../store/player'
 import { useSettings } from '../store/settings'
 import { useCard } from '../store/card'
@@ -14,15 +14,15 @@ import Cover from './Cover'
 import Lyrics from './Lyrics'
 
 function Controls({ big }: { big?: boolean }) {
-  const { playing, loading, trackId, setPlaying, next, prev } = usePlayer(useShallow((s) => ({
-    playing: s.playing, loading: s.loading, trackId: s.trackId, setPlaying: s.setPlaying, next: s.next, prev: s.prev,
+  const { playing, loading, error, retryable, retryPlayback, setPlaying, next, prev } = usePlayer(useShallow((s) => ({
+    playing: s.playing, loading: s.loading, error: s.error, retryable: s.retryable, retryPlayback: s.retryPlayback, setPlaying: s.setPlaying, next: s.next, prev: s.prev,
   })))
   return (
     <>
       <button className="icon glass" onClick={prev} aria-label="Предыдущий"><Icon d={PATH.prev} /></button>
-      <button className={`icon blob ${big ? 'big' : ''}`} data-playing={playing} disabled={loading && !trackId}
-        onClick={() => setPlaying(!playing)} aria-label={playing ? 'Пауза' : 'Играть'}>
-        <Icon d={playing ? PATH.pause : PATH.play} />
+      <button className={`icon blob ${big ? 'big' : ''}`} data-playing={playing} disabled={loading || (!!error && !retryable)}
+        onClick={() => error ? retryPlayback() : setPlaying(!playing)} aria-label={error && retryable ? 'Повторить' : playing ? 'Пауза' : 'Играть'}>
+        {error && retryable ? <Stroke><path d="M20 5v5h-5m5 0a8 8 0 1 0 0 6" /></Stroke> : <Icon d={playing ? PATH.pause : PATH.play} />}
       </button>
       <button className="icon glass" onClick={next} aria-label="Следующий"><Icon d={PATH.next} /></button>
     </>
@@ -40,13 +40,57 @@ function Clock({ duration }: { duration: number }) {
   return <div className="times"><span>{fmt(time)}</span><span>{fmt(duration)}</span></div>
 }
 
+type QueueViewportProps = { queueIds: number[]; onNearEnd: () => void; children: ReactNode }
+type QueueSnapshot = { scroller: HTMLElement; visible: [string, number][] }
+
+class QueueViewport extends Component<QueueViewportProps> {
+  private view: HTMLOListElement | null = null
+  private lastScroll = 0
+
+  getSnapshotBeforeUpdate(previous: QueueViewportProps): QueueSnapshot | null {
+    if (previous.queueIds === this.props.queueIds || !this.view) return null
+    const list = this.view
+    const scroller = list.scrollHeight > list.clientHeight + 1 ? list : list.closest<HTMLElement>('.sheet') ?? list
+    const frame = scroller.getBoundingClientRect()
+    const visible: [string, number][] = []
+    for (const row of list.querySelectorAll<HTMLElement>('[data-queue-id]')) {
+      const area = row.getBoundingClientRect()
+      if (row.dataset.queueId && area.bottom > frame.top && area.top < frame.bottom) visible.push([row.dataset.queueId, area.top])
+    }
+    return { scroller, visible }
+  }
+
+  componentDidUpdate(_previous: QueueViewportProps, _state: unknown, snapshot: QueueSnapshot | null) {
+    if (!snapshot || !this.view) return
+    const rows = new Map(Array.from(this.view.querySelectorAll<HTMLElement>('[data-queue-id]')).map((row) => [row.dataset.queueId, row]))
+    for (const [id, top] of snapshot.visible) {
+      const row = rows.get(id)
+      if (!row) continue
+      const moved = row.getBoundingClientRect().top - top
+      if (Math.abs(moved) > 1) {
+        snapshot.scroller.scrollTop += moved
+        if (snapshot.scroller === this.view) this.lastScroll = this.view.scrollTop
+      }
+      break
+    }
+  }
+
+  render() {
+    return <ol className="queue" aria-label="Очередь" ref={(view) => { this.view = view }} onScroll={(event) => {
+      const view = event.currentTarget
+      if (view.scrollTop > this.lastScroll && view.scrollHeight - view.clientHeight - view.scrollTop < 180) this.props.onNearEnd()
+      this.lastScroll = view.scrollTop
+    }}>{this.props.children}</ol>
+  }
+}
+
 const Queue = memo(function Queue() {
-  const { queue, index, playAt } = usePlayer(useShallow((s) => ({ queue: s.queue, index: s.index, playAt: s.playAt })))
+  const { queue, queueIds, index, playAt, prefetchWave } = usePlayer(useShallow((s) => ({ queue: s.queue, queueIds: s.queueIds, index: s.index, playAt: s.playAt, prefetchWave: s.prefetchWave })))
   const openMenu = useCard((s) => s.openMenu)
   return (
-    <ol className="queue" aria-label="Очередь">
+    <QueueViewport queueIds={queueIds} onNearEnd={prefetchWave}>
       {queue.map((t, i) => (
-        <li key={`${t.source}:${t.external_id}`} onContextMenu={(e) => { e.preventDefault(); openMenu(t, e.clientX, e.clientY) }}>
+        <li key={queueIds[i] ?? `${t.source}:${t.external_id}:${i}`} data-queue-id={queueIds[i]} data-played={i < index} onContextMenu={(e) => { e.preventDefault(); openMenu(t, e.clientX, e.clientY) }}>
           <button className="qrow" data-active={i === index} onClick={() => void playAt(queue, i)}>
             <Cover src={t.album_cover_url} size={120} />
             <span><b>{t.name}</b><small>{t.artist_name}</small></span>
@@ -55,7 +99,7 @@ const Queue = memo(function Queue() {
           <button className="row-more" aria-label="Ещё" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); openMenu(t, r.right - 344, r.bottom + 4) }}>⋯</button>
         </li>
       ))}
-    </ol>
+    </QueueViewport>
   )
 })
 
@@ -67,6 +111,9 @@ export default function PlayerBar() {
   const { openMenu, openPicker } = useCard()
   const [tab, setTab] = useState<'queue' | 'lyrics'>('queue')
   const navigate = useNavigate()
+  const location = useLocation()
+  const scrollPos = useRef(0)
+  const prefetchWave = usePlayer((s) => s.prefetchWave)
   const swipe = useRef<number | null>(null) // свайп вниз закрывает плеер на телефоне
   if (!cur) return null
   const dur = cur.duration_seconds
@@ -90,16 +137,24 @@ export default function PlayerBar() {
       </div>
 
       <section className="sheet" data-open={open} inert={!open} aria-label="Сейчас играет"
+        onScroll={(event) => {
+          const sheet = event.currentTarget
+          if (tab === 'queue' && sheet.scrollTop > scrollPos.current) {
+            const queue = sheet.querySelector('.side .queue')
+            if (queue && queue.getBoundingClientRect().bottom - sheet.getBoundingClientRect().bottom < 180) prefetchWave()
+          }
+          scrollPos.current = sheet.scrollTop
+        }}
         onTouchStart={(e) => { swipe.current = e.currentTarget.scrollTop === 0 ? e.touches[0].clientY : null }}
         onTouchEnd={(e) => { if (swipe.current !== null && e.changedTouches[0].clientY - swipe.current > 110) setOpen(false) }}>
         <button className="icon glass close" onClick={() => setOpen(false)} aria-label="Свернуть"><Icon d={PATH.down} /></button>
-        <div className="stage">
+        <div className="stage" data-mode={tab}>
           <div className="art-wrap">
-            <div className="art" data-playing={playing}>{cur.album_cover_url ? <img src={cur.album_cover_url} alt="" /> : <i />}</div>
+            <div className="art" data-playing={playing}><Cover src={cur.album_cover_url} fullscreen eager={open} /></div>
           </div>
           <div className="info">
             <h2>{cur.name}</h2>
-            <p><button className="artist-link" onClick={() => { setOpen(false); navigate(artistPath(cur)) }}>{cur.artist_name}</button></p>
+            <p><button className="artist-link" onClick={() => { setOpen(false); navigate(artistRoute(cur), { state: location.pathname === '/search' ? { searchQuery: new URLSearchParams(location.search).get('q'), searchSource: new URLSearchParams(location.search).get('source') } : location.state }) }}>{cur.artist_name}</button></p>
             <div className="acts">
               <Like track={cur} className="icon glass" />
               <button className="icon glass" onClick={() => openPicker(cur)} aria-label="В плейлист" title="В плейлист">
@@ -116,12 +171,12 @@ export default function PlayerBar() {
             <div className="controls"><Controls big /></div>
             {(error || loading) && <p className="note">{error ?? 'Готовлю трек… Это занимает несколько секунд.'}</p>}
           </div>
-          <div className="side glass">
-            <div className="tabs" role="tablist">
-              <button role="tab" aria-selected={tab === 'queue'} onClick={() => setTab('queue')}>Очередь</button>
-              <button role="tab" aria-selected={tab === 'lyrics'} onClick={() => setTab('lyrics')}>Текст</button>
+          <div className={tab === 'lyrics' ? 'side lyric-side' : 'side glass'}>
+            <div className="tabs" role="group" aria-label="Разделы плеера">
+              <button aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Очередь</button>
+              <button aria-pressed={tab === 'lyrics'} onClick={() => setTab('lyrics')}>Текст</button>
             </div>
-            {tab === 'queue' ? <Queue /> : <Lyrics track={cur} />}
+            {open && (tab === 'queue' ? <Queue /> : <Lyrics track={cur} />)}
           </div>
         </div>
       </section>

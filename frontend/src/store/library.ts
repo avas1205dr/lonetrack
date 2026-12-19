@@ -10,6 +10,8 @@ type Library = {
   likes: TrackMetadata[]
   playlists: Playlist[]
   recent: string[]
+  listenHistory: { track: TrackMetadata; count: number }[]
+  tastePlays: { track: TrackMetadata; count: number }[]
   plays: number
   seconds: number
   toggleLike: (t: TrackMetadata) => void
@@ -20,12 +22,13 @@ type Library = {
   pushRecent: (q: string) => void
   clearRecent: () => void
   setName: (n: string) => void
-  countPlay: (seconds: number) => void
+  countPlay: (track: TrackMetadata) => void
+  recordTastePlay: (track: TrackMetadata) => void
 }
 
 // Пока всё хранится в браузере (localStorage). Позже можно заменить на запросы к бэкенду, интерфейс не изменится.
 export const useLibrary = create<Library>()(persist((set) => ({
-  name: 'Слушатель', likes: [], playlists: [], recent: [], plays: 0, seconds: 0,
+  name: 'Слушатель', likes: [], playlists: [], recent: [], listenHistory: [], tastePlays: [], plays: 0, seconds: 0,
   toggleLike: (t) => set((s) => ({
     likes: s.likes.some((x) => keyOf(x) === keyOf(t)) ? s.likes.filter((x) => keyOf(x) !== keyOf(t)) : [t, ...s.likes],
   })),
@@ -44,5 +47,22 @@ export const useLibrary = create<Library>()(persist((set) => ({
   pushRecent: (q) => set((s) => ({ recent: [q, ...s.recent.filter((x) => x !== q)].slice(0, 8) })),
   clearRecent: () => set({ recent: [] }),
   setName: (name) => set({ name }),
-  countPlay: (sec) => set((s) => ({ plays: s.plays + 1, seconds: s.seconds + sec })),
+  countPlay: (track) => set((s) => {
+    const history = s.listenHistory ?? []
+    const key = keyOf(track)
+    return {
+      plays: s.plays + 1,
+      seconds: s.seconds + track.duration_seconds,
+      listenHistory: [{ track, count: (history.find((item) => keyOf(item.track) === key)?.count ?? 0) + 1 },
+        ...history.filter((item) => keyOf(item.track) !== key)].slice(0, 40),
+    }
+  }),
+  recordTastePlay: (track) => set((s) => {
+    const history = s.tastePlays ?? []
+    const key = keyOf(track)
+    const earlier = history.find((item) => keyOf(item.track) === key)
+    const count = Math.min(10_000, (earlier?.count ?? 0) + 1)
+    const added = [{ track, count }, ...history.filter((item) => keyOf(item.track) !== key)]
+    return { tastePlays: added.sort((a, b) => b.count - a.count).slice(0, 100) }
+  }),
 }), { name: 'lonetrack-library' }))

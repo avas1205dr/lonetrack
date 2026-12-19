@@ -1,13 +1,18 @@
-import { useEffect, useState } from 'react'
-import { thumb } from '../lib/img'
+import { useState } from 'react'
+import { coverCandidates } from '../lib/img'
 
-// Обложка с запасным вариантом: миниатюра -> оригинал -> заглушка (вместо значка «битой картинки»)
-export default function Cover({ src, size = 400 }: { src?: string | null; size?: number }) {
-  const [stage, setStage] = useState(0)
-  useEffect(() => setStage(0), [src])
-  if (!src || stage > 1) return <i />
-  return (
-    <img src={stage === 0 ? (thumb(src, size) ?? src) : src} alt="" loading="lazy" referrerPolicy="no-referrer"
-      onError={() => setStage((s) => s + 1)} />
-  )
+function CoverImages({ candidates, eager }: { candidates: string[]; eager: boolean }) {
+  const [index, setIndex] = useState(0)
+  const src = candidates[index]
+  if (!src) return <i className="cover-placeholder" aria-hidden="true" />
+  return <img key={src} src={src} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" referrerPolicy="no-referrer"
+    onError={() => setIndex((current) => current === index ? current + 1 : current)} />
+}
+
+export default function Cover({
+  src, size = 400, fullscreen = false, eager = false,
+}: { src?: string | null; size?: number; fullscreen?: boolean; eager?: boolean }) {
+  const candidates = coverCandidates(src, size, fullscreen)
+  // Reset the fallback state synchronously; late errors from the previous track cannot advance this list.
+  return <CoverImages key={JSON.stringify(candidates)} candidates={candidates} eager={eager} />
 }

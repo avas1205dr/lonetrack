@@ -1,9 +1,10 @@
-import { useState, type CSSProperties } from 'react'
+import { useState } from 'react'
 import { useLibrary, keyOf, type Playlist } from '../store/library'
 import { usePlayer } from '../store/player'
 import { fmt } from '../lib/time'
 import type { TrackMetadata } from '../api/types'
 import { useCard } from '../store/card'
+import { Link, useSearchParams } from 'react-router-dom'
 import Cover from '../components/Cover'
 
 function Rows({ tracks, onRemove }: { tracks: TrackMetadata[]; onRemove?: (k: string) => void }) {
@@ -30,7 +31,11 @@ export default function Library() {
   const { likes, playlists, addPlaylist, removePlaylist, addToPlaylist, removeFromPlaylist } = useLibrary()
   const cur = usePlayer((s) => s.queue[s.index])
   const playAt = usePlayer((s) => s.playAt)
-  const [openId, setOpenId] = useState<string | null>(null)
+  const [params, setParams] = useSearchParams()
+  const openId = params.get('playlist')
+  const setOpenId = (id: string | null) => setParams(id ? { playlist: id } : {})
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [creating, setCreating] = useState(false)
   const [name, setName] = useState('')
 
   const lists: Playlist[] = [{ id: 'liked', name: 'Любимые', tracks: likes }, ...playlists]
@@ -40,15 +45,19 @@ export default function Library() {
     const custom = open.id !== 'liked'
     return (
       <>
-        <button className="chip glass back" onClick={() => setOpenId(null)}>← Библиотека</button>
-        <h1 className="title">{open.name}</h1>
-        <p className="note">Треков: {open.tracks.length}</p>
+        <button className="chip glass back" onClick={() => { setOpenId(null); setConfirmDelete(false) }}>← Библиотека</button>
+        <header className="me detail-hero glass"><span className="playlist-art"><Cover src={open.tracks[0]?.album_cover_url} /></span><div><small className="page-kicker">Плейлист</small><h1 className="title static">{open.name}</h1><p className="note">Треков: {open.tracks.length}</p></div></header>
         <div className="actions">
           <button className="pill" disabled={!open.tracks.length} onClick={() => void playAt(open.tracks, 0)}>Слушать</button>
           {custom && <button className="pill glass" disabled={!cur} onClick={() => cur && addToPlaylist(open.id, cur)}>Добавить текущий трек</button>}
-          {custom && <button className="pill ghost" onClick={() => { removePlaylist(open.id); setOpenId(null) }}>Удалить плейлист</button>}
+          {custom && <button className="pill ghost" onClick={() => { if (!confirmDelete) { setConfirmDelete(true); return } removePlaylist(open.id); setOpenId(null); setConfirmDelete(false) }}>{confirmDelete ? 'Подтвердить удаление' : 'Удалить плейлист'}</button>}
         </div>
-        <Rows tracks={open.tracks} onRemove={custom ? (k) => removeFromPlaylist(open.id, k) : undefined} />
+        {open.tracks.length ? <Rows tracks={open.tracks} onRemove={custom ? (k) => removeFromPlaylist(open.id, k) : undefined} /> : (
+          <section className="playlist-empty glass"><h2 className="sub">Здесь пока нет треков</h2>
+            <p className="note">{custom ? 'Откройте меню трека и выберите «В плейлист».' : 'Нажмите на сердечко рядом с треком, чтобы добавить его сюда.'}</p>
+            <Link className="chip glass app-link" to="/search">Найти треки</Link>
+          </section>
+        )}
       </>
     )
   }
@@ -56,16 +65,42 @@ export default function Library() {
   return (
     <>
       <h1 className="title">Библиотека</h1>
-      <div className="tiles">
-        {lists.map((p, i) => (
-          <button key={p.id} className="tile" style={{ '--h': i * 47 } as CSSProperties} onClick={() => setOpenId(p.id)}>
-            <b>{p.name}</b><small>Треков: {p.tracks.length}</small>
+      <p className="note">Любимые треки и ваши подборки.</p>
+      <div className="playlist-grid">
+        {lists.map((p) => {
+          const favorite = p.id === 'liked'
+          const artwork = p.tracks.find((track) => track.album_cover_url)?.album_cover_url
+          return <button key={p.id} className="playlist-card glass" onClick={() => setOpenId(p.id)}>
+            <span className="playlist-card-art" data-favorite={favorite} aria-hidden="true">
+              {artwork ? <Cover src={artwork} /> : <span>{favorite ? '♥' : '♫'}</span>}
+            </span>
+            <span className="playlist-card-info">
+              <strong>{p.name}</strong><small>{p.tracks.length ? `Треков: ${p.tracks.length}` : 'Пока нет треков'}</small>
+            </span>
           </button>
-        ))}
-        <form className="tile glass new" onSubmit={(e) => { e.preventDefault(); addPlaylist(name); setName('') }}>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Новый плейлист" aria-label="Название плейлиста" />
-          <button className="pill" disabled={!name.trim()}>Создать</button>
-        </form>
+        })}
+        {creating ? (
+          <form className="playlist-card playlist-create glass" onSubmit={(e) => {
+            e.preventDefault()
+            if (!name.trim()) return
+            setOpenId(addPlaylist(name))
+            setName('')
+            setCreating(false)
+          }}>
+            <strong>Новый плейлист</strong>
+            <label htmlFor="playlist-name">Название</label>
+            <input id="playlist-name" ref={(el) => { el?.focus() }} value={name} maxLength={60} onChange={(e) => setName(e.target.value)} placeholder="Например, В дорогу" />
+            <div className="playlist-create-actions">
+              <button className="pill" disabled={!name.trim()}>Создать</button>
+              <button type="button" className="chip ghost" onClick={() => { setCreating(false); setName('') }}>Отмена</button>
+            </div>
+          </form>
+        ) : (
+          <button type="button" className="playlist-card glass" onClick={() => setCreating(true)}>
+            <span className="playlist-card-art playlist-card-add" aria-hidden="true">+</span>
+            <span className="playlist-card-info"><strong>Новый плейлист</strong><small>Соберите свою подборку</small></span>
+          </button>
+        )}
       </div>
     </>
   )
