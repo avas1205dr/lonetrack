@@ -1,6 +1,6 @@
-from sqlalchemy import ForeignKey, DateTime, func, Enum as SQLEnum, UniqueConstraint, String, Boolean
+# app/models/music.py
+from sqlalchemy import ForeignKey, Enum as SQLEnum, UniqueConstraint, String, Boolean
 from sqlalchemy.orm import mapped_column, Mapped, relationship
-from datetime import datetime
 import enum
 
 from app.db.base import Base

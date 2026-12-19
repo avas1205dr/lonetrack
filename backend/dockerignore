@@ -1,0 +1,13 @@
+# Локальное окружение Windows: в образе свой Linux-venv, это только раздувает сборку и портит его
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.git
+.gitignore
+# Секреты передаются через env_file, в образ их класть не нужно
+.env
+.env.*

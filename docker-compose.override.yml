@@ -1,0 +1,12 @@
+services:
+  app:
+    volumes:
+      - ./backend/app:/app/app
+      - ./backend/alembic:/app/alembic   # миграции, созданные в контейнере, появляются на диске
+      - ./data:/data                     # куки YouTube и ARL Deezer (папку обновляет scripts/sync_credentials.py)
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+  worker:
+    volumes:
+      - ./backend/app:/app/app
+      - ./backend/alembic:/app/alembic
+      - ./data:/data

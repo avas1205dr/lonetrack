@@ -1,4 +1,26 @@
 .venv/
 __pycache__/
 *.pyc
+.envdata/
+data/yt-sessions/
+
+# Local environment and credentials
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.dist
+!.env.*.example
+!.env.*.sample
+!.env.*.template
+!.env.*.dist
+cookies.txt
+*_cookies.txt
+credentials.json
+secrets.json
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
